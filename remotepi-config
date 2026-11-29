@@ -1,0 +1,1313 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""remotepi-config: configuration tool for the RemotePi Board (MSL Digital).
+
+Replacement for the "configtool" V2.0.4 utility (ARM binary shipped for Raspbian
+Buster / DietPi), which no longer runs on current systems because it relied on
+/sys/class/gpio (removed from recent kernels) and on direct access to /dev/mem.
+
+The board's serial protocol and memory map (EEPROM) were recovered by
+disassembling the original binary. Python 3.7+, standard library only.
+Not provided or endorsed by MSL Digital.
+"""
+import sys
+
+# Check prerequisites BEFORE the other imports: a minimal Python may lack C-written
+# modules (termios, mmap, ctypes, zlib...). Clear message instead of a raw traceback.
+REQUIRED_MODULES = ("argparse", "ctypes", "errno", "json", "glob", "mmap", "os", "re", "select",
+                    "shutil", "signal", "subprocess", "termios", "time", "zlib")
+MIN_PYTHON = (3, 7)
+
+
+def _missing_modules(names=REQUIRED_MODULES):
+    """Modules that really cannot be imported (missing or not loadable)."""
+    import importlib
+    out = []
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except ImportError as e:
+            out.append((name, str(e)))
+    return out
+
+
+def _prerequisites_or_exit():
+    problems = []
+    if sys.version_info < MIN_PYTHON:
+        problems.append("Python %d.%d or newer required (found: %s)"
+                        % (MIN_PYTHON + (sys.version.split()[0],)))
+    problems += ["Python module missing or unusable: %s (%s)" % m for m in _missing_modules()]
+    if problems:
+        sys.stderr.write("remotepi-config cannot start:\n  - %s\n"
+                         "Install a complete Python 3 (standard library) or use the system one.\n"
+                         % "\n  - ".join(problems))
+        sys.exit(1)
+
+
+_prerequisites_or_exit()
+
+import argparse
+import ctypes
+import errno
+import json
+import glob
+import mmap
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import termios
+import time
+import zlib
+
+__version__ = "1.9.0"
+ORIGINAL_VERSION = "2.0.4"
+
+# ----------------------------------------------------------------------------
+# Serial protocol (9600 baud, 8N1)
+# ----------------------------------------------------------------------------
+BAUD = termios.B9600
+ACK = 0x4B                       # 'K'
+ENTER_SEQ = (0x95, 0xA6, 0xB7)   # enter configuration mode
+CMD_BOOTLOADER = 0x01
+CMD_FIRMWARE = 0x02
+CMD_ECHO = 0x05
+CMD_READ = 0x0A                  # + address -> 1 byte
+CMD_WRITE = 0x0B                 # + address + value -> ACK
+CMD_RESET = 0x14                 # sent twice -> ACK
+CMD_EXIT = 0xFF                  # -> ACK
+
+# EEPROM memory map
+ADDR_ON = 1                      # 5 bytes: protocol, addr high/low, cmd high/low
+ADDR_OFF = 6                     # 5 bytes, same layout
+ADDR_POWERON = 0x14              # 0x00 = ON, 0xFF = OFF
+ADDR_BUTTON = 0x15               # button LED, % (default 2 if 0xFF)
+ADDR_TIMER_HI = 0x16             # timer, high byte
+ADDR_TIMER_LO = 0x17             # timer, low byte (0xFFFF = off)
+ADDR_BOOTDELAY = 0x18            # seconds (default 75 if 0xFF)
+ADDR_GREEN = 0x19                # green LED, % (default 100 if 0xFF)
+
+DEFAULT_BUTTON, DEFAULT_BOOTDELAY, DEFAULT_GREEN = 2, 75, 100
+
+# IR protocol numbers (IRMP table, as in the original binary)
+PROTOCOLS = [
+    "NOT DEFINED", "SIRCS", "NEC", "SAMSUNG", "MATSUSHITA", "KASEIKYO",
+    "RECS80", "RC5", "DENON", "RC6", "SAMSUNG32", "APPLE", "RECS80EX",
+    "NUBERT", "BANG OLUFSON", "GRUNDIG", "NOKIA", "SIEMENS", "FDC", "RCCAR",
+    "JVC", "RC6A", "NIKON", "RUWIDO", "IR60", "KATHREIN", "NETBOX", "NEC16",
+    "NEC42", "LEGO", "THOMSON", "BOSE", "A1TVBOX", "ORTEK", "TELEFUNKEN",
+    "ROOMBA", "RCMM32", "RCMM24", "RCMM12", "", "",
+]
+
+# Pins (BCM numbering)
+PIN_TXD, PIN_RXD = 14, 15
+FSEL_IN, FSEL_OUT, FSEL_ALT0 = 0, 1, 4
+FSEL_UART = 100      # UART function: ALT0 on Pi 1-4, a4 on Pi 5 (RP1)
+
+
+class BoardError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------
+# GPIO
+# ----------------------------------------------------------------------------
+class GpioNone:
+    """Does not touch any pin (--gpio none)."""
+    noop = True
+    method = "none (--gpio none: pins are not touched)"
+
+    def state(self, pin):
+        return None
+
+    def level(self, pin):
+        return None
+
+    def fsel(self, pin, mode):
+        pass
+
+    def release(self, pin):
+        pass
+
+    def write(self, pin, level):
+        pass
+
+    def close(self):
+        pass
+
+
+class GpioMem:
+    """GPIO register access through /dev/gpiomem (BCM2835/2836/2837/2711).
+
+    Needs neither root (group 'gpio'), nor sysfs, nor /dev/mem.
+    """
+    noop = False
+    SET0, CLR0 = 0x1C // 4, 0x28 // 4
+
+    method = "/dev/gpiomem (direct register access, Pi 1-4; UART function = ALT0)"
+
+    def __init__(self, path="/dev/gpiomem"):
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_SYNC)
+        except OSError as e:
+            raise BoardError("Cannot open %s: %s" % (path, e.strerror))
+        self.mm = mmap.mmap(self.fd, 4096, mmap.MAP_SHARED,
+                            mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
+        # guaranteed 32-bit accesses (a register must not be written byte by byte)
+        self.regs = (ctypes.c_uint32 * 1024).from_buffer(self.mm)
+
+    def fsel(self, pin, mode):
+        if mode == FSEL_UART:
+            mode = FSEL_ALT0
+        reg, shift = pin // 10, (pin % 10) * 3
+        self.regs[reg] = (self.regs[reg] & ~(7 << shift)) | (mode << shift)
+
+    def write(self, pin, level):
+        self.regs[self.SET0 if level else self.CLR0] = 1 << pin
+
+    def release(self, pin):
+        self.fsel(pin, FSEL_IN)
+
+    FSEL_NAMES = ("IN", "OUT", "ALT5", "ALT4", "ALT0", "ALT1", "ALT2", "ALT3")
+
+    def level(self, pin):
+        """Logic level read on the pin: 1 or 0 (read-only)."""
+        return (self.regs[0x34 // 4] >> pin) & 1
+
+    def state(self, pin):
+        """Current function of the pin (read-only)."""
+        reg, shift = pin // 10, (pin % 10) * 3
+        return self.FSEL_NAMES[(self.regs[reg] >> shift) & 7]
+
+    def close(self):
+        self.regs = None
+        self.mm.close()
+        os.close(self.fd)
+
+
+class GpioPinctrl:
+    """'pinctrl' tool (raspi-utils package on Raspberry Pi OS; Raspberry Pi Tools add-on on LibreELEC).
+
+    The only possible access on Raspberry Pi 5, where GPIOs go through the RP1 chip.
+    Uses '-p' (40-pin header pins) and the GPIO14/GPIO15 names, like the
+    irswitch.sh / shutdown.sh scripts for Pi 5.
+    """
+    noop = False
+
+    def __init__(self, uart_alt="a0"):
+        self.bin = shutil.which("pinctrl") or "/usr/bin/pinctrl"
+        self.uart_alt = uart_alt
+        self.method = "pinctrl (%s; UART function = %s)" % (self.bin, uart_alt)
+        self.header_only = ["-p"]
+        probe = subprocess.run([self.bin, "-p", "get", "GPIO%d" % PIN_TXD],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if probe.returncode:                      # old pinctrl: no -p option
+            self.header_only = []
+
+    def _run(self, pin, *args):
+        name = ("GPIO%d" % pin) if self.header_only else str(pin)
+        cmd = [self.bin] + self.header_only + ["set", name] + list(args)
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except OSError as e:
+            raise BoardError("pinctrl not found: %s" % e.strerror)
+        if r.returncode:
+            raise BoardError("pinctrl failed: " + r.stderr.decode(errors="replace").strip())
+
+    def fsel(self, pin, mode):
+        if mode == FSEL_UART:
+            self._run(pin, self.uart_alt)
+        else:
+            self._run(pin, "op" if mode == FSEL_OUT else "ip")
+
+    def write(self, pin, level):
+        self._run(pin, "dh" if level else "dl")
+
+    def release(self, pin):
+        """Like irswitch.sh: input with pull-down."""
+        self._run(pin, "ip", "pd")
+
+    def level(self, pin):
+        m = re.search(r"\|\s*(hi|lo)\b", self.state(pin) or "")
+        return None if not m else (1 if m.group(1) == "hi" else 0)
+
+    def state(self, pin):
+        """Output of 'pinctrl get' for the pin (read-only)."""
+        name = ("GPIO%d" % pin) if self.header_only else str(pin)
+        r = subprocess.run([self.bin] + self.header_only + ["get", name],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        if r.returncode:
+            return None
+        return " ".join(r.stdout.decode(errors="replace").split())
+
+    def close(self):
+        pass
+
+
+def _raspberry_pi_model():
+    try:
+        with open("/proc/device-tree/model", "rb") as f:
+            return f.read().rstrip(b"\0").decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def is_pi5():
+    return "Raspberry Pi 5" in _raspberry_pi_model()
+
+
+def make_gpio(kind):
+    if kind == "none":
+        return GpioNone()
+    pi5 = is_pi5()
+    if kind in ("auto", "gpiomem") and not pi5 and os.path.exists("/dev/gpiomem"):
+        return GpioMem()
+    if kind in ("auto", "pinctrl") or pi5:
+        if shutil.which("pinctrl") or os.path.exists("/usr/bin/pinctrl"):
+            return GpioPinctrl("a4" if pi5 else "a0")
+    raise BoardError("No GPIO access available (/dev/gpiomem missing and 'pinctrl' not found). "
+                     "Check that you are on a Raspberry Pi, or use --gpio none.")
+
+
+def wake_board(gpio):
+    """Pulses on GPIO15 that put the board in configuration mode,
+    then hand GPIO14/15 back to the UART (ALT0 function)."""
+    gpio.fsel(PIN_RXD, FSEL_OUT)
+    gpio.write(PIN_RXD, 1)
+    time.sleep(0.125)
+    gpio.write(PIN_RXD, 0)
+    for level in (1, 0, 1, 0):
+        time.sleep(0.200)
+        gpio.write(PIN_RXD, level)
+    gpio.fsel(PIN_TXD, FSEL_UART)
+    gpio.fsel(PIN_RXD, FSEL_UART)
+    time.sleep(0.100)
+
+
+# ----------------------------------------------------------------------------
+# Serial + board
+# ----------------------------------------------------------------------------
+def default_device():
+    # Pi 5: serial0 points by default to the debug connector (ttyAMA10);
+    # the UART on pins 8/10 is /dev/ttyAMA0 (dtparam=uart0).
+    order = ("/dev/ttyAMA0", "/dev/serial0") if is_pi5() else ("/dev/serial0", "/dev/ttyAMA0", "/dev/ttyS0")
+    for dev in order:
+        if os.path.exists(dev):
+            return dev
+    return "/dev/serial0"
+
+
+class Serial:
+    def __init__(self, path):
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            msg = "Failed to open serial port %s : %s" % (path, e.strerror)
+            if e.errno == errno.ENOENT:
+                found = sorted(glob.glob("/dev/ttyAMA*") + glob.glob("/dev/ttyS*") + glob.glob("/dev/serial*"))
+                msg += "\nSerial ports present: %s" % (", ".join(found) or "none")
+                msg += ("\nNo UART is exposed on pins 8/10. On Pi 5, add "
+                        "'dtparam=uart0' to config.txt and reboot (/dev/ttyAMA0 must appear);"
+                        "\non Pi 3/4: enable_uart=1 and dtoverlay=disable-bt.")
+            raise BoardError(msg)
+        try:
+            attrs = termios.tcgetattr(self.fd)
+            cc = attrs[6]
+            cc[termios.VMIN], cc[termios.VTIME] = 1, 0
+            cflag = termios.CS8 | termios.CREAD | termios.CLOCAL   # 8N1, 1 stop bit
+            termios.tcsetattr(self.fd, termios.TCSANOW,
+                              [termios.IGNPAR, 0, cflag, 0, BAUD, BAUD, cc])
+            termios.tcflush(self.fd, termios.TCIOFLUSH)
+        except termios.error as e:
+            os.close(self.fd)
+            raise BoardError("%s is not a usable serial port: %s" % (path, e.args[-1]))
+
+    def write(self, data):
+        """One byte at a time, 1 ms apart (like the original tool)."""
+        for i, b in enumerate(data):
+            if i:
+                time.sleep(0.001)
+            os.write(self.fd, bytes((b,)))
+
+    def read(self, timeout_ms):
+        r, _, _ = select.select([self.fd], [], [], timeout_ms / 1000.0)
+        if not r:
+            return None
+        d = os.read(self.fd, 1)
+        if not d:
+            raise BoardError("Failed to read from serial port")
+        return d[0]
+
+    def drain(self):
+        while self.read(0) is not None:
+            pass
+
+    def close(self):
+        os.close(self.fd)
+
+
+class Board:
+    def __init__(self, ser):
+        self.ser = ser
+
+    def _cmd(self, data, timeout_ms, what, lead=True):
+        if lead:
+            time.sleep(0.001)
+        self.ser.write(data)
+        b = self.ser.read(timeout_ms)
+        if b is None:
+            raise BoardError("Timeout reading from serial port (%s)" % what)
+        return b
+
+    def _cmd_ack(self, data, timeout_ms, what):
+        if self._cmd(data, timeout_ms, what) != ACK:
+            raise BoardError("Unexpected response from the board (%s)" % what)
+
+    def try_enter(self):
+        self.ser.write(ENTER_SEQ)
+        return self.ser.read(200) == ACK
+
+    def firmware(self):
+        return self._cmd([CMD_FIRMWARE], 100, "firmware")
+
+    def bootloader(self):
+        return self._cmd([CMD_BOOTLOADER], 100, "bootloader")
+
+    def echo(self, value):
+        return self._cmd([CMD_ECHO, value], 100, "echo")
+
+    def read(self, addr):
+        return self._cmd([CMD_READ, addr], 500, "EEPROM read %d" % addr)
+
+    def write(self, addr, value):
+        self._cmd_ack([CMD_WRITE, addr, value & 0xFF], 100, "EEPROM write %d" % addr)
+
+    def reset(self):
+        self._cmd_ack([CMD_RESET, CMD_RESET], 5000, "reset")
+
+    def exit(self):
+        self._cmd_ack([CMD_EXIT], 100, "exit")
+
+
+# ----------------------------------------------------------------------------
+# Reading / writing the configuration
+# ----------------------------------------------------------------------------
+def read_config(board):
+    rd = board.read
+    cfg = {
+        "on": tuple(rd(a) for a in range(ADDR_ON, ADDR_ON + 5)),
+        "off": tuple(rd(a) for a in range(ADDR_OFF, ADDR_OFF + 5)),
+        "poweron": rd(ADDR_POWERON),
+        "button": rd(ADDR_BUTTON),
+        "timer_hi": rd(ADDR_TIMER_HI),
+        "timer_lo": rd(ADDR_TIMER_LO),
+        "bootdelay": rd(ADDR_BOOTDELAY),
+        "green": rd(ADDR_GREEN),
+    }
+    if cfg["button"] == 0xFF:
+        cfg["button"] = DEFAULT_BUTTON
+    if cfg["bootdelay"] == 0xFF:
+        cfg["bootdelay"] = DEFAULT_BOOTDELAY
+    if cfg["green"] == 0xFF:
+        cfg["green"] = DEFAULT_GREEN
+    cfg["timer"] = (cfg["timer_hi"] << 8) + cfg["timer_lo"]
+    return cfg
+
+
+def _print_ir(label, cmd):
+    proto, ah, al, ch, cl = cmd
+    if proto >= len(PROTOCOLS):          # 0xFF = never learned
+        print("  %s command : NOT SET" % label)
+        return
+    name = PROTOCOLS[proto] or "PROTOCOL %d" % proto
+    print("  %s command :" % label)
+    print("    Protocol : %s" % name)
+    print("    Address High : %u" % ah)
+    print("    Address Low  : %u" % al)
+    print("    Command High : %u" % ch)
+    print("    Command Low  : %u" % cl)
+
+
+def ir_spec(cmd):
+    """Compact form of an IR command, read back by --set-ir (name, or number if the name contains a space)."""
+    proto = cmd[0]
+    name = PROTOCOLS[proto] if proto < len(PROTOCOLS) else ""
+    label = name if name and " " not in name else str(proto)
+    return ":".join([label] + [str(v) for v in cmd[1:]])
+
+
+def print_config(cfg):
+    print("Current RemotePi Board configuration :")
+    print("Learned IR Commands :")
+    _print_ir("ON", cfg["on"])
+    _print_ir("OFF", cfg["off"])
+    print("Pushbutton illumination intensity : %u %%" % cfg["button"])
+    print("Green power indicator LED intensity : %u %%" % cfg["green"])
+    print("Boot delay : %u seconds " % cfg["bootdelay"])
+    print("Power-on state : %s" % ("OFF" if cfg["poweron"] == 0xFF else "ON"))
+    print("Auto power-on timer : %s" % (
+        "DISABLED" if cfg["timer"] == 0xFFFF else "%u minutes" % cfg["timer"]))
+    restore = ["--set-ir %s=%s" % (slot, ir_spec(cfg[slot])) for slot in ("on", "off")
+               if 1 <= cfg[slot][0] < len(PROTOCOLS)]
+    if restore:
+        print("\nTo restore the IR commands: remotepi-config " + " ".join(restore))
+    print()
+
+
+def print_connection(args, gpio, device, daemon_found):
+    """'Connection' block of --check: serial port, GPIO pins, irswitch.sh state."""
+    model = _raspberry_pi_model() or "unknown"
+    print("Connection used by this tool:")
+    print("Raspberry Pi: %s" % model)
+    print("Serial port: %s (9600 baud, 8N1)%s" % (device, "" if args.device else " [auto-detected]"))
+    print("GPIO access: %s" % gpio.method)
+    print("Pins: GPIO%d = TXD (header pin 8), GPIO%d = RXD (pin 10)"
+          % (PIN_TXD, PIN_RXD))
+    if gpio.noop:
+        print("          (pins not touched: no wake-up pulses, --gpio none)")
+    else:
+        print("          GPIO%d receives the wake-up pulses before configuration;" % PIN_RXD)
+        print("          GPIO%d is set back to input at the end (like the original tool)" % PIN_TXD)
+    if args.keep_daemon:
+        state = ("--keep-daemon: irswitch.sh left running (process %s)" % ", ".join(map(str, daemon_found))
+                 if daemon_found else "--keep-daemon: no irswitch.sh running")
+    elif daemon_found:
+        state = "irswitch.sh (process %s) paused during configuration, resumed at the end" \
+                % ", ".join(map(str, daemon_found))
+    else:
+        state = "no irswitch.sh running: nothing to pause"
+    print("irswitch.sh: %s" % state)
+    print()
+
+
+UART_CONFIG_FILES = ("/flash/config.txt", "/boot/firmware/config.txt", "/boot/config.txt")
+UART_CONFIG_RE = re.compile(
+    r"^\s*(enable_uart\s*=|dtparam=(uart\d|krnbt)|dtoverlay=(disable-bt|miniuart-bt|uart\d|pi3-disable-bt|pi3-miniuart-bt))")
+CONSOLE_RE = re.compile(r"console=(serial\d|ttyAMA\d+|ttyS\d+)(,\d+)?")
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def os_pretty_name(path="/etc/os-release"):
+    for line in (_read_text(path) or "").splitlines():
+        if line.startswith("PRETTY_NAME="):
+            return line.split("=", 1)[1].strip().strip('"')
+    return None
+
+
+def uart_config(paths=UART_CONFIG_FILES):
+    """(file, active UART lines) of the first config.txt found, or (None, [])."""
+    for path in paths:
+        text = _read_text(path)
+        if text is not None:
+            return path, [l.strip() for l in text.splitlines() if UART_CONFIG_RE.match(l)]
+    return None, []
+
+
+def serial_console(cmdline):
+    """Serial consoles declared on the kernel command line."""
+    return [m.group(0) for m in CONSOLE_RE.finditer(cmdline or "")]
+
+
+def serial_report(device):
+    """Description of the serial port: link target, permissions."""
+    out = []
+    real = os.path.realpath(device)
+    out.append("%s%s" % (device, "" if real == device else " -> %s" % real))
+    if not os.path.exists(device):
+        out.append("MISSING")
+    else:
+        rw = (os.access(device, os.R_OK), os.access(device, os.W_OK))
+        out.append("read %s, write %s" % ("yes" if rw[0] else "NO", "yes" if rw[1] else "NO"))
+    return real, " ; ".join(out)
+
+
+def _safe(fn, default="unavailable"):
+    try:
+        v = fn()
+        return default if v is None or v == "" else v
+    except Exception as e:                            # diagnostics must never make --check fail
+        return "%s (%s)" % (default, e)
+
+
+def print_diagnostics(args, gpio, device, board, link):
+    """'Diagnostics' block of --check: everything is read-only."""
+    rows = []
+    add = lambda label, text: rows.append((label, text))
+    add("Tool", "remotepi-config %s, Python %s" % (__version__, sys.version.split()[0]))
+    un = os.uname()
+    add("System", "%s, kernel %s (%s)" % (_safe(os_pretty_name, "unknown OS"), un.release, un.machine))
+    add("User", "%s (uid %d)" % ("root" if os.geteuid() == 0 else "non-root", os.geteuid()))
+
+    real, text = serial_report(device)
+    add("Serial port", text)
+    if is_pi5() and real.endswith("ttyAMA10"):
+        add("  WARNING", "ttyAMA10 is the Pi 5 debug port, not the one on pins 8/10 "
+                         "(use /dev/ttyAMA0 with dtparam=uart0)")
+    present = sorted(glob.glob("/dev/ttyAMA*") + glob.glob("/dev/ttyS[0-9]*") + glob.glob("/dev/serial*"))
+    add("Ports present", " ".join(present) if present else "none")
+    consoles = serial_console(_read_text("/proc/cmdline"))
+    if not consoles:
+        add("Serial console", "none on the kernel command line")
+    else:
+        same = [c for c in consoles
+                if os.path.realpath("/dev/" + c.split("=", 1)[1].split(",")[0]) == real]
+        if same:
+            add("Serial console", "ACTIVE on the port in use (%s): disable it, "
+                                 "the kernel writes text to it" % ", ".join(same))
+        else:
+            add("Serial console", "%s: not the board's port" % ", ".join(consoles))
+    cfg_file, cfg_lines = uart_config()
+    if cfg_file is None:
+        add("config.txt", "not found (%s)" % ", ".join(UART_CONFIG_FILES))
+    else:
+        add("config.txt", "%s: %s" % (cfg_file, " | ".join(cfg_lines) if cfg_lines else "no active UART line"))
+
+    for pin, name in ((PIN_TXD, "TXD"), (PIN_RXD, "RXD")):
+        add("GPIO%d (%s)" % (pin, name),
+            "not read (--gpio none)" if gpio.noop else _safe(lambda pin=pin: gpio.state(pin)))
+
+    add("Link", "connected after %d attempt(s), %.1f s (max %d)" % (link["attempts"], link["seconds"], args.attempts))
+    add("Bootloader", _safe(lambda: "version %d" % board.bootloader()))
+    def echo():
+        got = board.echo(0x5A)
+        return "OK (0x5A echoed back)" if got == 0x5A else "UNEXPECTED RESPONSE (0x%02X instead of 0x5A)" % got
+    add("Echo test", _safe(echo))
+
+    print("Diagnostics:")
+    for label, text in rows:
+        print("%-16s: %s" % (label, text))
+    print()
+
+
+# ----------------------------------------------------------------------------
+# --check: OK / INFO / WARNING / ERROR verdicts with advice (read-only)
+# ----------------------------------------------------------------------------
+LEVELS = ("OK", "INFO", "WARNING", "ERROR")
+SCRIPT_DIRS = ("/storage/.config",)       # LibreELEC; otherwise the folder of the running irswitch.sh
+
+
+def _uptime():
+    try:
+        return float(_read_text("/proc/uptime").split()[0])
+    except (AttributeError, ValueError, IndexError):
+        return None
+
+
+def _proc_state(pid):
+    """State letter of the process (R, S, T = stopped...) or None."""
+    text = _read_text("/proc/%d/stat" % pid)
+    if not text:
+        return None
+    try:
+        return text.rsplit(")", 1)[1].split()[0]
+    except IndexError:
+        return None
+
+
+def _proc_cmdline(pid):
+    text = _read_text("/proc/%d/cmdline" % pid) or ""
+    return " ".join(text.replace("\0", " ").split())
+
+
+def port_holders(real_device, skip=None):
+    """Processes (pid, command line) that already have the serial port open."""
+    skip = os.getpid() if skip is None else skip
+    out = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == skip:
+            continue
+        try:
+            for fd in os.listdir("/proc/%s/fd" % entry):
+                try:
+                    if os.path.realpath("/proc/%s/fd/%s" % (entry, fd)) == real_device:
+                        out.append((int(entry), _proc_cmdline(int(entry)) or "?"))
+                        break
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return out
+
+
+def check_uptime(uptime, bootdelay):
+    if uptime is None:
+        return [("INFO", "Boot", "uptime unreadable", None)]
+    if uptime < bootdelay + 15:
+        return [("WARNING", "Boot",
+                 "the Pi booted %d s ago; the board is still blinking during its boot delay (%d s)"
+                 % (uptime, bootdelay),
+                 "wait for the green LED to stop blinking before configuring")]
+    return [("OK", "Boot", "up for %d s (board boot delay: %d s)" % (uptime, bootdelay), None)]
+
+
+def check_port(device, real, pi5):
+    if not os.path.exists(device):
+        return [("ERROR", "Serial port", "%s missing" % device,
+                 "enable the UART (Pi 5: dtparam=uart0; Pi 3/4: enable_uart=1) then reboot")]
+    res = []
+    if not (os.access(device, os.R_OK) and os.access(device, os.W_OK)):
+        res.append(("ERROR", "Serial port", "%s: insufficient permissions" % device,
+                    "run as root, or add the user to the dialout group"))
+    elif pi5 and real.endswith("ttyAMA10"):
+        res.append(("ERROR", "Serial port", "%s -> ttyAMA10: Pi 5 debug port" % device,
+                    "use /dev/ttyAMA0 (-D /dev/ttyAMA0) after adding dtparam=uart0"))
+    else:
+        res.append(("OK", "Serial port", "%s accessible" % (device if device == real else "%s -> %s" % (device, real)), None))
+    return res
+
+
+def check_console(cmdline, real):
+    consoles = serial_console(cmdline)
+    same = [c for c in consoles if os.path.realpath("/dev/" + c.split("=", 1)[1].split(",")[0]) == real]
+    if same:
+        return [("ERROR", "Serial console", "the kernel uses the board's port (%s)" % ", ".join(same),
+                 "remove %s from the kernel command line (cmdline.txt) and reboot" % ", ".join(same))]
+    if consoles:
+        return [("OK", "Serial console", "%s: not the board's port" % ", ".join(consoles), None)]
+    return [("OK", "Serial console", "no serial console on the kernel command line", None)]
+
+
+def check_holders(holders):
+    if holders:
+        return [("WARNING", "Port in use", "also opened by: " + " ; ".join("%d %s" % h for h in holders),
+                 "stop that program (serial getty, Bluetooth service, other software) before configuring")]
+    return [("OK", "Port in use", "no other process uses the port", None)]
+
+
+def check_uart_type(real, pi5, cfg_file, cfg_lines, cfg_mtime, uptime, now):
+    res = []
+    base = os.path.basename(real)
+    if not pi5:
+        if base.startswith("ttyS"):
+            res.append(("WARNING", "UART type",
+                        "%s is the mini-UART: its speed depends on the CPU clock" % base,
+                        "prefer the PL011 (ttyAMA0): dtoverlay=disable-bt in config.txt, then reboot"))
+        elif base.startswith("ttyAMA"):
+            res.append(("OK", "UART type", "%s (PL011), stable speed" % base, None))
+    if cfg_file is not None and cfg_mtime is not None and uptime is not None and cfg_mtime > now - uptime:
+        res.append(("WARNING", "config.txt", "%s modified since last boot" % cfg_file,
+                    "reboot the Pi for the UART changes to apply"))
+    elif cfg_file is None:
+        res.append(("INFO", "config.txt", "not found: UART settings cannot be checked", None))
+    elif pi5 and not any(l.startswith("dtparam=uart0") for l in cfg_lines) and not os.path.exists("/dev/ttyAMA0"):
+        res.append(("ERROR", "config.txt", "dtparam=uart0 missing and /dev/ttyAMA0 does not exist",
+                    "add dtparam=uart0 to %s then reboot" % cfg_file))
+    else:
+        res.append(("OK", "config.txt", "%s: %s" % (cfg_file, " | ".join(cfg_lines) or "no UART line (default)"), None))
+    return res
+
+
+def check_scripts(pids, states, dirs):
+    res = []
+    if not pids:
+        res.append(("WARNING", "irswitch.sh", "no instance running",
+                    "the remote will not be able to turn the Pi off; check autostart.sh"))
+    elif len(pids) > 1:
+        res.append(("WARNING", "irswitch.sh", "%d instances running (%s)" % (len(pids), ", ".join(map(str, pids))),
+                    "keep only one (killall irswitch.sh then start it again)"))
+    elif states.get(pids[0]) == "T":
+        res.append(("WARNING", "irswitch.sh", "process %d is stopped (SIGSTOP)" % pids[0],
+                    "a previous run of the tool may have been interrupted: kill -CONT %d" % pids[0]))
+    else:
+        res.append(("OK", "irswitch.sh", "running (process %d)" % pids[0], None))
+    folder = next((d for d in dirs if d and os.path.isdir(d)), None)
+    if folder is None:
+        res.append(("INFO", "Scripts", "scripts folder not found (%s)" % ", ".join(d for d in dirs if d), None))
+        return res
+    for name in ("irswitch.sh", "shutdown.sh", "autostart.sh"):
+        path = os.path.join(folder, name)
+        if not os.path.exists(path):
+            res.append(("WARNING", name, "missing from %s" % folder, "copy the script again (see README §4)"))
+        elif name != "autostart.sh" and not os.access(path, os.X_OK):
+            res.append(("WARNING", name, "not executable", "chmod +x %s" % path))
+        elif name == "autostart.sh" and "irswitch.sh" not in (_read_text(path) or ""):
+            res.append(("WARNING", name, "does not start irswitch.sh", "add the launch line (README §4)"))
+        else:
+            res.append(("OK", name, "present in %s" % folder, None))
+    return res
+
+
+def check_gpio14(level, daemon_running):
+    if level is None:
+        return []
+    if level and daemon_running:
+        return [("WARNING", "GPIO14", "high at rest while irswitch.sh is running",
+                 "either the board is requesting a shutdown, or the pin is still in UART mode; irswitch.sh sees it as a shutdown order")]
+    return [("OK", "GPIO14", "level %s before the tool touched it" % ("high" if level else "low"), None)]
+
+
+def check_eeprom(raw):
+    """raw: dict address -> byte read."""
+    res = []
+    slots = {n: tuple(raw[b + i] for i in range(5)) for n, b in (("ON", ADDR_ON), ("OFF", ADDR_OFF))}
+    for name, cmd in slots.items():
+        if all(v == 0xFF for v in cmd):
+            res.append(("INFO", "Key " + name, "not learned",
+                        "learning: hold the board's button for ~10 s (README §7)"))
+        elif cmd[0] >= len(PROTOCOLS) or cmd[0] == 0:
+            res.append(("WARNING", "Key " + name, "unknown protocol %d, incomplete or corrupted command" % cmd[0],
+                        "learn the key again, or --clear-ir %s" % name.lower()))
+        elif not PROTOCOLS[cmd[0]]:
+            res.append(("INFO", "Key " + name, "protocol %d (no name in the original table)" % cmd[0], None))
+        else:
+            res.append(("OK", "Key " + name, "learned: %s" % ir_spec(cmd), None))
+    if slots["ON"] == slots["OFF"] and slots["ON"][0] != 0xFF:
+        res.append(("INFO", "Keys", "ON and OFF are identical: the same key switches on and off (toggle)", None))
+    b, g = raw[ADDR_BUTTON], raw[ADDR_GREEN]
+    if b != 0xFF and b > 50:
+        res.append(("WARNING", "Button LED", "%d %% out of range (0-50): the firmware will use %d %%" % (b, DEFAULT_BUTTON),
+                    "set it with -b"))
+    if g != 0xFF and g > 100:
+        res.append(("WARNING", "Green LED", "%d %% out of range (0-100): the firmware will use %d %%" % (g, DEFAULT_GREEN),
+                    "set it with -g"))
+    elif g != 0xFF and g % 2:
+        res.append(("INFO", "Green LED", "%d %%: the firmware ignores the least significant bit (%d %%)" % (g, g & 0xFE), None))
+    if raw[ADDR_POWERON] not in (0x00, 0xFF):
+        res.append(("WARNING", "Power-on state", "unexpected value %d (0 = ON, 255 = OFF)" % raw[ADDR_POWERON],
+                    "set it with -p=ON or -p=OFF"))
+    if not any(l == "WARNING" for l, *_ in res):
+        res.append(("OK", "EEPROM", "consistent values", None))
+    return res
+
+
+def check_link(board, patterns=(0x5A, 0xA5, 0x00, 0x01, 0x80)):
+    """Repeated echo (never 0xFF, the exit command) and response time."""
+    worst = 0.0
+    for v in patterns:
+        t = time.time()
+        try:
+            got = board.echo(v)
+        except BoardError as e:
+            return [("ERROR", "Link", "echo 0x%02X got no response (%s)" % (v, e), "check port, wiring, serial console")]
+        worst = max(worst, time.time() - t)
+        if got != v:
+            return [("ERROR", "Link", "echo 0x%02X: received 0x%02X" % (v, got),
+                     "unstable link: mini-UART? wiring? serial console?")]
+    if worst > 0.05:
+        return [("WARNING", "Link", "%d correct echoes but slow (%.0f ms)" % (len(patterns), worst * 1000),
+                 "heavy load on the Pi or degraded link")]
+    return [("OK", "Link", "%d correct echoes, slowest response %.0f ms" % (len(patterns), worst * 1000), None)]
+
+
+def check_power():
+    try:
+        r = subprocess.run(["vcgencmd", "get_throttled"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        val = int(r.stdout.decode().split("=")[1], 16)
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return []
+    flags = [(0x1, "under-voltage right now"), (0x4, "throttled right now"),
+             (0x10000, "under-voltage since boot"), (0x40000, "throttling since boot")]
+    hit = [txt for bit, txt in flags if val & bit]
+    if hit:
+        return [("WARNING", "Pi power supply", "%s (get_throttled=0x%X)" % (", ".join(hit), val),
+                 "use an adequate power supply and check the power path (cable, connector, board): under-voltage can disturb the Pi and the board")]
+    return [("OK", "Pi power supply", "no under-voltage detected (get_throttled=0x%X)" % val, None)]
+
+
+def check_modules():
+    missing = _missing_modules()
+    if missing:                          # only happens if the tool managed to start anyway
+        return [("ERROR", "Python modules", "missing: " + ", ".join(m[0] for m in missing),
+                 "install a complete Python 3")]
+    return [("OK", "Python modules", "Python %s: the %d required modules are present"
+             % (sys.version.split()[0], len(REQUIRED_MODULES)), None)]
+
+
+def check_programs(pi5):
+    """External programs used by the tool or by the shutdown scripts."""
+    res = []
+    pinctrl = shutil.which("pinctrl") or ("/usr/bin/pinctrl" if os.path.exists("/usr/bin/pinctrl") else None)
+    if pinctrl:
+        res.append(("OK", "pinctrl", pinctrl, None))
+    elif pi5:
+        res.append(("ERROR", "pinctrl", "not found: the only possible GPIO access on Pi 5 (and required by the scripts)",
+                    "install raspi-utils (Raspberry Pi OS) or the Raspberry Pi Tools add-on (LibreELEC)"))
+    else:
+        res.append(("INFO", "pinctrl", "not found: /dev/gpiomem will be used; the irswitch.sh/shutdown.sh scripts need it", None))
+    poweroff = shutil.which("poweroff")
+    res.append(("OK", "poweroff", poweroff, None) if poweroff else
+               ("WARNING", "poweroff", "not found: irswitch.sh will not be able to power the Pi off",
+                "check the PATH or adapt irswitch.sh"))
+    if shutil.which("vcgencmd"):
+        res.append(("OK", "vcgencmd", shutil.which("vcgencmd"), None))
+    else:
+        res.append(("INFO", "vcgencmd", "missing: the Pi's power supply cannot be checked", None))
+    try:                                  # shutdown.sh uses 'sleep 0.125': sleep must accept fractions
+        r = subprocess.run(["sleep", "0.01"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        ok = r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    res.append(("OK", "sleep", "accepts fractions of a second (0.125 in shutdown.sh)", None) if ok else
+               ("WARNING", "sleep", "rejects fractions of a second",
+                "shutdown.sh would send a wrong pulse sequence; use a sleep that accepts them (e.g. a recent busybox sleep)"))
+    return res
+
+
+def print_check_report(results):
+    print("Configuration check:")
+    for level, label, msg, advice in results:
+        print("[%-9s] %-20s %s" % (level, label, msg))
+        if advice and level in ("WARNING", "ERROR"):
+            print("%32s-> %s" % ("", advice))
+    counts = {l: sum(1 for r in results if r[0] == l) for l in LEVELS}
+    print("\nSummary: %d OK, %d info, %d warning, %d error\n"
+          % (counts["OK"], counts["INFO"], counts["WARNING"], counts["ERROR"]))
+    return counts["ERROR"]
+
+
+def collect_system_checks(args, gpio, device, daemon_found, states, gpio14, bootdelay=DEFAULT_BOOTDELAY):
+    """Checks that do not need the board."""
+    real = os.path.realpath(device)
+    up = _uptime()
+    cfg_file, cfg_lines = uart_config()
+    mtime = None
+    if cfg_file:
+        try:
+            mtime = os.stat(cfg_file).st_mtime
+        except OSError:
+            pass
+    res = check_modules() + check_programs(is_pi5())
+    res += check_port(device, real, is_pi5())
+    res += check_console(_read_text("/proc/cmdline"), real)
+    if os.path.exists(device):
+        res += check_holders(port_holders(real))
+    res += check_uart_type(real, is_pi5(), cfg_file, cfg_lines, mtime, up, time.time())
+    res += check_uptime(up, bootdelay)
+    res += check_power()
+    dirs = list(SCRIPT_DIRS)
+    for pid in daemon_found:                      # folder of the script actually running
+        for tok in _proc_cmdline(pid).split():
+            if tok.endswith("irswitch.sh") and os.path.isabs(tok):
+                dirs.insert(0, os.path.dirname(tok))
+    res += check_scripts(daemon_found, states, dirs)
+    res += check_gpio14(gpio14, bool(daemon_found))
+    if is_pi5():
+        res.append(("INFO", "Pi 5 support", "MSL lists firmware 2.0 for Pi 2, 3B, 3B+ and 4B; the Pi 5 is not officially supported", None))
+    return res
+
+
+BACKUP_FORMAT = "remotepi-eeprom-backup"
+EEPROM_SIZE = 256
+
+
+def eeprom_dump(board):
+    """Read the 256 bytes of the board's EEPROM."""
+    return bytes(board.read(a) for a in range(EEPROM_SIZE))
+
+
+def save_backup(path, data, firmware):
+    """Write the backup (JSON). Refuses to overwrite an existing file."""
+    obj = {
+        "format": BACKUP_FORMAT,
+        "tool_version": __version__,
+        "firmware": firmware,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "eeprom": data.hex(),
+        "crc32": "%08x" % (zlib.crc32(data) & 0xFFFFFFFF),
+    }
+    try:
+        with open(path, "x", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2)
+            f.write("\n")
+    except FileExistsError:
+        raise BoardError("File %s already exists: choose another name (nothing is overwritten)." % path)
+    except OSError as e:
+        raise BoardError("Cannot write backup %s: %s" % (path, e.strerror or e))
+
+
+def load_backup(path):
+    """Read and validate a backup; returns (bytes, firmware)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            obj = json.load(f)
+    except OSError as e:
+        raise BoardError("Cannot read backup %s: %s" % (path, e.strerror or e))
+    except ValueError:
+        raise BoardError("%s is not a valid remotepi-config backup (unreadable JSON)." % path)
+    try:
+        if obj["format"] != BACKUP_FORMAT:
+            raise ValueError
+        data = bytes.fromhex(obj["eeprom"])
+        crc = int(obj["crc32"], 16)
+        fw = int(obj["firmware"])
+    except (KeyError, ValueError, TypeError):
+        raise BoardError("%s is not a valid remotepi-config backup." % path)
+    if len(data) != EEPROM_SIZE:
+        raise BoardError("Invalid backup: %d bytes instead of %d." % (len(data), EEPROM_SIZE))
+    if zlib.crc32(data) & 0xFFFFFFFF != crc:
+        raise BoardError("Corrupted backup (bad checksum): restore refused.")
+    return data, fw
+
+
+def plan_writes(args):
+    """Ordered list of (address, value) writes requested."""
+    w = []
+    if args.buttonled is not None:
+        w.append((ADDR_BUTTON, args.buttonled))
+    if args.poweronstate is not None:
+        w.append((ADDR_POWERON, 0x00 if args.poweronstate == "ON" else 0xFF))
+    if args.powerontimer is not None:
+        t = 0xFFFF if args.powerontimer == 0 else args.powerontimer
+        w += [(ADDR_TIMER_HI, t >> 8), (ADDR_TIMER_LO, t & 0xFF)]
+    if args.bootdelay is not None:
+        w.append((ADDR_BOOTDELAY, args.bootdelay))
+    if args.greenled is not None:
+        w.append((ADDR_GREEN, args.greenled))
+    if args.clear_ir:
+        targets = {"on", "off"} if "all" in args.clear_ir else set(args.clear_ir)
+        for name, base in (("on", ADDR_ON), ("off", ADDR_OFF)):
+            if name in targets:                       # 5 bytes: "not learned" = FF
+                w += [(base + i, 0xFF) for i in range(5)]
+    for slot, cmd in args.set_ir or []:
+        w += [((ADDR_ON if slot == "on" else ADDR_OFF) + i, v) for i, v in enumerate(cmd)]
+    return w
+
+
+# ----------------------------------------------------------------------------
+# irswitch.sh daemon (RemotePi shutdown script): paused during configuration
+# ----------------------------------------------------------------------------
+def _daemon_pids(name="irswitch.sh"):
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % entry, "rb") as f:
+                if name.encode() in f.read():
+                    pids.append(int(entry))
+        except OSError:
+            pass
+    return pids
+
+
+def _signal_all(pids, sig):
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
+
+
+# ----------------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------------
+USAGE = """\
+Usage: remotepi-config [options]
+Options:
+  -h or --help                  Show this help
+  -l or --list                  Show the board's current configuration
+  -b or --buttonled=value       Intensity of the red pushbutton LED, in %.
+                                Values 0-50. Default: 2
+  -g or --greenled=value        Intensity of the green LED (power indicator), in %.
+                                Values 0-100. Default: 100
+  -d or --bootdelay=value       Blink duration of the green LED at startup,
+                                in seconds. Values 0-254. Default: 75
+  -p or --poweronstate=value    State when power is (re)connected to the board.
+                                Values ON or OFF. Default: OFF
+  -t or --powerontimer=value    Automatic power-on after x minutes of shutdown.
+                                Values 0-65534. 0 = timer disabled (default)
+  -c or --clear-ir=on|off|all   Clear the learned IR command for ON, for OFF, or both
+                                (all). Repeatable: -c on -c off. Other settings
+                                are not touched. Learning is done on the board.
+       --set-ir=on|off=PROTOCOL:ADDR_HIGH:ADDR_LOW:CMD_HIGH:CMD_LOW
+                                Write the ON or OFF IR command directly (restore,
+                                copy). PROTOCOL: name (NEC, KASEIKYO, RC5...) or number 1-40;
+                                the 4 other values: 0-255. Example:
+                                --set-ir on=KASEIKYO:32:2:143:32
+       --check                  Show the connection used (serial port, GPIO, irswitch.sh) and
+                                detailed diagnostics, then check the hardware and software
+                                configuration (UART, console, scripts, EEPROM, link): verdict
+                                OK / INFO / WARNING / ERROR and advice for each point.
+                                Read-only.
+       --backup=file            Save the 256 bytes of the EEPROM (settings and IR keys)
+                                to a file. Done BEFORE any other change requested in the
+                                same command. Never overwrites a file.
+       --restore=file           Put the EEPROM back to the state of a backup (only the
+                                differing bytes are written, then read back). Cannot be
+                                combined with other changes.
+  -r or --reset=RESET           Back to factory settings (also clears the learned
+                                IR commands). Must be written exactly -r=RESET
+
+Additional options:
+  -D or --device=path           Serial port (default: /dev/serial0, else /dev/ttyAMA0)
+       --gpio=auto|gpiomem|pinctrl|none
+                                GPIO pin access method (default: auto)
+       --attempts=N             Connection attempts to the board (default: 20)
+       --keep-daemon            Do not pause irswitch.sh during configuration
+       --force                  Continue despite an unsupported firmware version
+
+Example:
+  remotepi-config -b=10 -p=ON
+  Sets the pushbutton LED to 10 % and powers the Pi on when power returns.
+"""
+
+
+def _int_range(lo, hi):
+    def conv(s):
+        try:
+            v = int(s, 10)
+        except ValueError:
+            raise argparse.ArgumentTypeError("integer expected: %r" % s)
+        if not lo <= v <= hi:
+            raise argparse.ArgumentTypeError("value out of range (%d-%d): %d" % (lo, hi, v))
+        return v
+    return conv
+
+
+def _on_off(s):
+    if s.upper() not in ("ON", "OFF"):
+        raise argparse.ArgumentTypeError("ON or OFF expected: %r" % s)
+    return s.upper()
+
+
+def _protocol(text):
+    if text.isdigit():
+        n = int(text)
+        if not 1 <= n < len(PROTOCOLS):
+            raise argparse.ArgumentTypeError("protocol number out of range (1-%d): %d" % (len(PROTOCOLS) - 1, n))
+        return n
+    name = text.upper().replace("_", " ").replace("-", " ")
+    if name in ("", "NOT DEFINED") or name not in PROTOCOLS:
+        raise argparse.ArgumentTypeError("unknown protocol: %r (see -l for the names, or a number 1-%d)"
+                                         % (text, len(PROTOCOLS) - 1))
+    return PROTOCOLS.index(name)
+
+
+def _set_ir(text):
+    fmt = "expected format: on|off=PROTOCOL:ADDR_HIGH:ADDR_LOW:CMD_HIGH:CMD_LOW"
+    m = re.fullmatch(r"(on|off)=(.+)", text, re.I)
+    if not m:
+        raise argparse.ArgumentTypeError("%s (received: %r)" % (fmt, text))
+    parts = m.group(2).split(":")
+    if len(parts) != 5:
+        raise argparse.ArgumentTypeError("%s: 5 fields separated by ':'" % fmt)
+    vals = [_int_range(0, 255)(p) for p in parts[1:]]
+    return m.group(1).lower(), (_protocol(parts[0]),) + tuple(vals)
+
+
+def _reset_word(s):
+    if s != "RESET":
+        raise argparse.ArgumentTypeError("write -r=RESET (in capitals) to confirm")
+    return s
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        sys.stderr.write("Error: %s\n\n%s" % (message, USAGE))
+        raise SystemExit(2)
+
+
+def build_parser():
+    p = _Parser(add_help=False, prog="remotepi-config")
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("-l", "--list", action="store_true")
+    p.add_argument("-b", "--buttonled", type=_int_range(0, 50))
+    p.add_argument("-g", "--greenled", type=_int_range(0, 100))
+    p.add_argument("-d", "--bootdelay", type=_int_range(0, 254))
+    p.add_argument("-p", "--poweronstate", type=_on_off)
+    p.add_argument("-t", "--powerontimer", type=_int_range(0, 65534))
+    p.add_argument("-r", "--reset", type=_reset_word)
+    p.add_argument("--set-ir", action="append", type=_set_ir, metavar="on|off=PROTO:AH:AL:CH:CL")
+    p.add_argument("-c", "--clear-ir", action="append", type=str.lower,
+                   choices=("on", "off", "all"))
+    p.add_argument("--check", action="store_true")
+    p.add_argument("--backup", metavar="FILE", default=None)
+    p.add_argument("--restore", metavar="FILE", default=None)
+    p.add_argument("-D", "--device", default=None)
+    p.add_argument("--gpio", choices=("auto", "gpiomem", "pinctrl", "none"), default="auto")
+    p.add_argument("--attempts", type=_int_range(1, 1000), default=20)
+    p.add_argument("--keep-daemon", action="store_true")
+    p.add_argument("--force", action="store_true")
+    return p
+
+
+def _normalize(argv):
+    """Accept the original form '-b=10' in addition to '-b 10' and '--buttonled=10'."""
+    out = []
+    for a in argv:
+        m = re.fullmatch(r"(-[A-Za-z])=(.*)", a)
+        out += [m.group(1), m.group(2)] if m else [a]
+    return out
+
+
+def run(args):
+    restore = load_backup(args.restore) if args.restore else None   # before any hardware access
+    gpio = make_gpio(args.gpio)
+    daemon_found = _daemon_pids()
+    states = {p: _proc_state(p) for p in daemon_found} if args.check else {}   # before pausing
+    gpio14 = None
+    if args.check and not gpio.noop:
+        try:
+            gpio14 = gpio.level(PIN_TXD)
+        except Exception:
+            pass
+    pids = [] if args.keep_daemon else daemon_found
+    _signal_all(pids, signal.SIGSTOP)
+    ser = None
+    checked, errors, sys_checks = False, 0, []
+    try:
+        if not gpio.noop:
+            wake_board(gpio)
+        device = args.device or default_device()
+        sys_checks = []
+        if args.check:
+            sys_checks = collect_system_checks(args, gpio, device, daemon_found, states, gpio14)
+        ser = Serial(device)
+        board = Board(ser)
+
+        print("Trying to establish communication...", end="", flush=True)
+        ser.drain()
+        t0, tries = time.time(), 0
+        for _ in range(args.attempts):
+            tries += 1
+            if board.try_enter():
+                break
+            print(".", end="", flush=True)
+        else:
+            print()
+            raise BoardError(
+                "No response from RemotePi Board.\n"
+                "Check: board correctly mounted, UART enabled, serial console disabled, "
+                "right port (--device).")
+        link = {"attempts": tries, "seconds": time.time() - t0}
+        print("Success\n")
+
+        fw = board.firmware()
+        print("RemotePi Board firmware version : %s" % ("2.0" if fw == 2 else "Unknown (%d)" % fw))
+        print()
+        if fw != 2 and not args.force:
+            raise BoardError(
+                "This tool only supports firmware V2.0 (the board reports %d).\n"
+                "Update the board, or use --force at your own risk." % fw)
+
+        if args.backup:
+            data = eeprom_dump(board)
+            save_backup(args.backup, data, fw)
+            print("EEPROM saved to %s (%d bytes)." % (args.backup, len(data)))
+
+        if restore is not None:
+            data, bfw = restore
+            if bfw != fw and not args.force:
+                raise BoardError("The backup comes from firmware %d, the board runs %d: "
+                                 "restore refused (--force to override)." % (bfw, fw))
+            current = eeprom_dump(board)
+            diffs = [(a, data[a]) for a in range(EEPROM_SIZE) if current[a] != data[a]]
+            for addr, val in diffs:
+                board.write(addr, val)
+            for addr, val in diffs:
+                got = board.read(addr)
+                if got != val:
+                    raise BoardError("Verification failed at address %d: wrote %d, read back %d"
+                                     % (addr, val, got))
+            print("EEPROM restored: %d byte(s) changed and verified, %d already identical."
+                  % (len(diffs), EEPROM_SIZE - len(diffs)))
+        elif args.reset:
+            board.reset()
+            print("Board reset to factory settings.")
+        else:
+            writes = plan_writes(args)
+            for addr, val in writes:
+                board.write(addr, val)
+            for addr, val in writes:                  # verification by reading back
+                got = board.read(addr)
+                if got != val:
+                    raise BoardError("Verification failed at address %d: wrote %d, read back %d"
+                                     % (addr, val, got))
+            if writes:
+                print("%d value(s) written and verified." % len(writes))
+            for slot, cmd in args.set_ir or []:
+                print("IR command %s written: %s." % (slot.upper(), ir_spec(cmd)))
+            if args.clear_ir:
+                cleared = {"on", "off"} if "all" in args.clear_ir else set(args.clear_ir)
+                print("IR command cleared: %s." % " and ".join(n.upper() for n in ("on", "off") if n in cleared))
+        if args.list:
+            print_config(read_config(board))
+        if args.check:
+            print_connection(args, gpio, device, daemon_found)
+            print_diagnostics(args, gpio, device, board, link)
+            raw = {a: board.read(a) for a in range(0, 0x1A)}
+            results = [r for r in sys_checks if r[1] != "Boot"]
+            results += check_uptime(_uptime(), DEFAULT_BOOTDELAY if raw[ADDR_BOOTDELAY] == 0xFF else raw[ADDR_BOOTDELAY])
+            results.append(("OK", "Firmware", "version 2.0", None) if fw == 2 else
+                           ("WARNING", "Firmware", "version %d (--force)" % fw, None))
+            results += check_link(board)
+            results += check_eeprom(raw)
+            order = {"ERROR": 0, "WARNING": 1, "INFO": 2, "OK": 3}
+            results.sort(key=lambda r: order[r[0]])
+            checked = True
+            errors = print_check_report(results)
+        board.exit()
+        return 1 if args.check and errors else 0
+    except BoardError as e:
+        if args.check and not checked:
+            fail = sys_checks + [("ERROR", "Link", str(e).splitlines()[0], "see the lines above and README §9")]
+            print()
+            print_check_report(sorted(fail, key=lambda r: {"ERROR": 0, "WARNING": 1, "INFO": 2, "OK": 3}[r[0]]))
+        raise
+    finally:
+        if ser is not None:
+            ser.close()
+        try:
+            gpio.release(PIN_TXD)              # like the original tool: GPIO14 as input
+        except Exception:
+            pass
+        gpio.close()
+        _signal_all(pids, signal.SIGCONT)
+
+
+def main(argv=None):
+    argv = _normalize(sys.argv[1:] if argv is None else list(argv))
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.reset and (args.clear_ir or args.set_ir):
+        parser.error("-r=RESET already clears all IR commands: do not combine with --clear-ir or --set-ir")
+    if args.restore and (args.reset or args.clear_ir or args.set_ir or args.backup
+                         or any(v is not None for v in (args.buttonled, args.greenled, args.bootdelay,
+                                                        args.poweronstate, args.powerontimer))):
+        parser.error("--restore cannot be combined with any other change (nor --backup)")
+    if args.set_ir:
+        slots = [slot for slot, _ in args.set_ir]
+        if len(set(slots)) != len(slots):
+            parser.error("--set-ir: only one value per key (on, off)")
+        cleared = {"on", "off"} if "all" in (args.clear_ir or []) else set(args.clear_ir or [])
+        if cleared & set(slots):
+            parser.error("--set-ir and --clear-ir target the same key")
+
+    print()
+    print("RemotePi Board configuration utility (remotepi-config %s, equivalent of MSL Digital's V%s)"
+          % (__version__, ORIGINAL_VERSION))
+    print("More information: http://www.msldigital.com/")
+    print()
+
+    actions = (args.list or args.check or args.backup or args.restore or args.reset or args.clear_ir or args.set_ir or args.buttonled is not None
+               or args.greenled is not None or args.bootdelay is not None
+               or args.poweronstate is not None or args.powerontimer is not None)
+    if args.help or not actions:
+        print(USAGE)
+        return 0
+    try:
+        rc = run(args)
+        if rc:
+            print("Finished: errors were detected (see above).", file=sys.stderr)
+            return rc
+    except BoardError as e:
+        print("\n%s\nError executing Config Tool." % e, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    print("Successfully completed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
